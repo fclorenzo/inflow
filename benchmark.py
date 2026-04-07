@@ -23,34 +23,57 @@ from p4runtime_lib.switch import ShutdownAllSwitchConnections
 
 benchmark_dir = "benchmark_results"
 
+def calculate_stats(data_points):
+    """Helper function to calculate average, std dev, variance, and CV."""
+    if not data_points:
+        return {'avg': 0.0, 'stdev': 0.0, 'var': 0.0, 'cv': 0.0}
+    if len(data_points) == 1:
+        return {'avg': round(data_points[0], 3), 'stdev': 0.0, 'var': 0.0, 'cv': 0.0}
+
+    avg = statistics.mean(data_points)
+    stdev = statistics.stdev(data_points)
+    variance = statistics.variance(data_points)
+    cv = (stdev / avg * 100) if avg > 0 else 0.0 # Coefficient of Variation (%)
+
+    return {
+        'avg': round(avg, 3),
+        'stdev': round(stdev, 3),
+        'var': round(variance, 3),
+        'cv': round(cv, 3)
+    }
+
 def parse_ping_robust(output):
-    """Parses individual pings, drops outliers, and calculates Mean + StdDev."""
-    # Find all individual time=X.XX ms values
+    """Parses individual pings, drops outliers, and calculates full stats."""
     times = re.findall(r'time=([\d\.]+)\s+ms', output)
     if not times:
-        return {'avg': 0.0, 'mdev': 0.0}
-    
-    # Convert to floats and sort them
+        return calculate_stats([])
+
     float_times = sorted([float(t) for t in times])
-    
-    # If we have enough packets, drop the highest 2 and lowest 2 (Outlier removal)
+
+    # Drop highest 2 and lowest 2 outliers
     if len(float_times) >= 10:
         clean_times = float_times[2:-2]
     else:
         clean_times = float_times
-        
-    avg = statistics.mean(clean_times)
-    # Stdev requires at least 2 data points
-    mdev = statistics.stdev(clean_times) if len(clean_times) > 1 else 0.0
-    
-    return {'avg': round(avg, 3), 'mdev': round(mdev, 3)}
 
-def parse_iperf(output):
-    """Parses iperf output to get bandwidth in Mbits/sec."""
+    return calculate_stats(clean_times)
+
+def parse_iperf_robust(output):
+    """Parses iperf output per-second intervals to calculate throughput stats."""
+    # Matches every Mbits/sec report in the output
     matches = re.findall(r'(\d+\.?\d*)\s+Mbits/sec', output)
-    if matches:
-        return float(matches[-1]) 
-    return None
+    if not matches:
+        return calculate_stats([])
+
+    # Convert to floats. We drop the last match because iperf prints
+    # a final "summary" line that aggregates the whole 5 seconds.
+    # We only want the individual 1-second interval reports.
+    if len(matches) > 1:
+        float_matches = [float(m) for m in matches[:-1]]
+    else:
+        float_matches = [float(matches[0])]
+
+    return calculate_stats(float_matches)
 
 def run_tests(net, phase, sizes):
     print(f"\n--- Starting {phase} Tests ---")
@@ -60,61 +83,66 @@ def run_tests(net, phase, sizes):
     results = {}
     for size in sizes:
         print(f"\nTesting Packet Size: {size} Bytes...")
-        
+
         # 0. Kill leftovers
         h1.cmd('killall -9 iperf')
         h2.cmd('killall -9 iperf')
         time.sleep(1)
 
-        # 1. Latency Test (Ping) - We send 15 pings to have enough data to drop outliers
+        # 1. Latency Test (Ping)
         ping_out = h1.cmd(f'ping -c 15 -s {size} {h2.IP()}')
-        ping_stats = parse_ping_robust(ping_out)
-        
-        # 2. Throughput Test (UDP - Capped at 5M)
+        p_stats = parse_ping_robust(ping_out)
+
+        # 2. Throughput Test (UDP - Capped at 5M, reporting every 1 sec)
         h2.cmd('iperf -s -u &')
-        time.sleep(1) 
-        
-        iperf_out = h1.cmd(f'iperf -c {h2.IP()} -u -b 5M -l {size} -t 5')
-        throughput = parse_iperf(iperf_out)
-        
-        if throughput is None:
-            throughput = 0.0 
-            
+        time.sleep(1)
+
+        # Added '-i 1' to get per-second intervals for variation calculations
+        iperf_out = h1.cmd(f'iperf -c {h2.IP()} -u -b 5M -l {size} -t 5 -i 1')
+        t_stats = parse_iperf_robust(iperf_out)
+
         # 3. Aggressive cleanup & COOLDOWN
         h2.cmd('killall -9 iperf')
-        
-        results[size] = {
-            'latency': ping_stats['avg'], 
-            'mdev': ping_stats['mdev'], 
-            'throughput': throughput
-        }
-        print(f"  Result -> Latency: {ping_stats['avg']} ms (±{ping_stats['mdev']}) | Throughput: {throughput} Mbps")
-        
-        # PROFESSOR'S SUGGESTION: Let the system sleep between sizes
+
+        results[size] = {'latency': p_stats, 'throughput': t_stats}
+
+        print(f"  Latency    -> Avg: {p_stats['avg']} ms | Var: {p_stats['var']} | CV: {p_stats['cv']}%")
+        print(f"  Throughput -> Avg: {t_stats['avg']} Mbps | Var: {t_stats['var']} | CV: {t_stats['cv']}%")
+
         print("  [Cooling down CPU for 5 seconds...]")
         time.sleep(5)
-        
+
     return results
 
 def plot_and_save(baseline, inflow, sizes):
     print("\n--- Generating Graphs and CSV ---")
-    
+
     if not os.path.exists(benchmark_dir):
         os.makedirs(benchmark_dir)
-    
-    # 1. Save CSV (Now includes StdDev)
-    with open(os.path.join(benchmark_dir, 'benchmark_results.csv'), 'w', newline='') as csvfile:
+
+    # 1. Save CSV (Now heavily expanded with variation metrics)
+    csv_path = os.path.join(benchmark_dir, 'benchmark_results.csv')
+    with open(csv_path, 'w', newline='') as csvfile:
         writer = csv.writer(csvfile)
-        writer.writerow(['Phase', 'Size (Bytes)', 'Latency Avg (ms)', 'Latency StdDev (ms)', 'Throughput (Mbps)'])
+        writer.writerow([
+            'Phase', 'Size (Bytes)',
+            'Lat_Avg (ms)', 'Lat_StdDev', 'Lat_Var', 'Lat_CV (%)',
+            'TP_Avg (Mbps)', 'TP_StdDev', 'TP_Var', 'TP_CV (%)'
+        ])
         for s in sizes:
-            writer.writerow(['Baseline', s, baseline[s]['latency'], baseline[s]['mdev'], baseline[s]['throughput']])
-            writer.writerow(['InFlow', s, inflow[s]['latency'], inflow[s]['mdev'], inflow[s]['throughput']])
-    print("Saved 'benchmark_results.csv'")
+            bl = baseline[s]['latency']
+            bt = baseline[s]['throughput']
+            il = inflow[s]['latency']
+            it = inflow[s]['throughput']
+
+            writer.writerow(['Baseline', s, bl['avg'], bl['stdev'], bl['var'], bl['cv'], bt['avg'], bt['stdev'], bt['var'], bt['cv']])
+            writer.writerow(['InFlow', s, il['avg'], il['stdev'], il['var'], il['cv'], it['avg'], it['stdev'], it['var'], it['cv']])
+    print(f"Saved '{csv_path}'")
 
     # 2. Plot Latency
     plt.figure(figsize=(8, 5))
-    bl_lat = [baseline[s]['latency'] for s in sizes]
-    if_lat = [inflow[s]['latency'] for s in sizes]
+    bl_lat = [baseline[s]['latency']['avg'] for s in sizes]
+    if_lat = [inflow[s]['latency']['avg'] for s in sizes]
     plt.plot(sizes, bl_lat, marker='o', label='Baseline (No Security)')
     plt.plot(sizes, if_lat, marker='s', label='InFlow (Tag+Verify+Declassify)')
     plt.xlabel('Packet Size (Bytes)')
@@ -127,8 +155,8 @@ def plot_and_save(baseline, inflow, sizes):
 
     # 3. Plot Throughput
     plt.figure(figsize=(8, 5))
-    bl_tp = [baseline[s]['throughput'] for s in sizes]
-    if_tp = [inflow[s]['throughput'] for s in sizes]
+    bl_tp = [baseline[s]['throughput']['avg'] for s in sizes]
+    if_tp = [inflow[s]['throughput']['avg'] for s in sizes]
     plt.plot(sizes, bl_tp, marker='o', label='Baseline')
     plt.plot(sizes, if_tp, marker='s', label='InFlow')
     plt.xlabel('Packet Size (Bytes)')
@@ -147,26 +175,24 @@ def cleanup_mininet():
     time.sleep(2)
 
 def main():
-    # Set up argparse for selective testing
     parser = argparse.ArgumentParser(description="InFlow Benchmark Script")
     parser.add_argument('--size', type=int, help="Run a specific packet size (e.g., 64, 128, 1024)")
     args = parser.parse_args()
-    
-    setLogLevel('error') 
-    
-    # Apply arguments
+
+    setLogLevel('error')
+
     if args.size:
         sizes = [args.size]
         print(f"*** Running ISOLATED test for {args.size} Bytes ***")
     else:
         sizes = [64, 128, 256, 512, 1024]
-    
+
     cleanup_mininet()
-    
+
     p4info_path = 'inflow.p4info.txtpb'
     json_path = 'inflow.json'
     bmv2_exe = 'simple_switch_grpc'
-    
+
     if not os.path.exists(json_path):
         print("Error: Compile inflow.p4 first!")
         sys.exit(1)
@@ -175,22 +201,22 @@ def main():
     net = Mininet(topo=None, host=P4Host, switch=P4Switch, controller=None)
     h1 = net.addHost('h1', ip="10.0.1.1/24", mac="00:00:00:00:01:01")
     h2 = net.addHost('h2', ip="10.0.3.2/24", mac="00:00:00:00:03:02")
-    
+
     s1 = net.addSwitch('s1', sw_path=bmv2_exe, json_path=json_path, thrift_port=9090, grpc_port=9551, dpid="0")
     s2 = net.addSwitch('s2', sw_path=bmv2_exe, json_path=json_path, thrift_port=9091, grpc_port=9552, dpid="1")
     s3 = net.addSwitch('s3', sw_path=bmv2_exe, json_path=json_path, thrift_port=9092, grpc_port=9553, dpid="2")
-    
+
     net.addLink(h1, s1)
     net.addLink(s1, s2)
     net.addLink(s2, s3)
     net.addLink(s3, h2)
-    
+
     net.start()
-    h1.setARP("10.0.3.2", "00:00:00:00:03:02") 
+    h1.setARP("10.0.3.2", "00:00:00:00:03:02")
     h2.setARP("10.0.1.1", "00:00:00:00:01:01")
     h1.setDefaultRoute("dev h1-eth0")
     h2.setDefaultRoute("dev h2-eth0")
-    time.sleep(3) # Wait before system fully starts
+    time.sleep(3)
 
     p4info_helper = p4runtime_lib.helper.P4InfoHelper(p4info_path)
     s1_conn = p4runtime_lib.bmv2.Bmv2SwitchConnection('s1', address='127.0.0.1:9551', device_id=0)
@@ -204,25 +230,21 @@ def main():
     install_static_rules(p4info_helper, s1_conn, s2_conn, s3_conn)
     time.sleep(2)
 
-    # WARMUP (Dry Run) - Stretches OS buffers
     if len(sizes) > 1:
         run_tests(net, 'Warmup (Dry Run)', sizes)
 
-    # 4. Run Baseline
     baseline_results = run_tests(net, 'Baseline', sizes)
 
-    # 5. Enable InFlow
     print("\n--- Applying InFlow Security Policies ---")
     apply_policy(p4info_helper, s1_conn, s2_conn, s3_conn, conf=1, integ=1, secret_key="BenchmarkKey")
     enable_firewall(p4info_helper, s2_conn)
     time.sleep(2)
 
-    # 6. Run InFlow Tests
     inflow_results = run_tests(net, 'InFlow', sizes)
 
     ShutdownAllSwitchConnections()
     net.stop()
-    
+
     plot_and_save(baseline_results, inflow_results, sizes)
     print("\n✅ Benchmarking Complete!")
 
