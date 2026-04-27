@@ -1,32 +1,30 @@
 /*
- * InFlow: Phase 1 - Core Data Plane Skeleton
+ * InFlow: corrected version
  * Target: BMv2 V1Model
  */
 #include <core.p4>
-#include <v1model.p4> // Standard V1Model architecture definitions [cite: 707]
+#include <v1model.p4>
 
-// --- 1. Header Definitions ---
+// --- 1. Constants ---
 
-// Custom EtherType for InFlow.
-// We use 0x88B5, which is in the "Experimental" range.
 const bit<16> ETHERTYPE_INFLOW = 0x88B5;
 const bit<16> ETHERTYPE_IPV4   = 0x0800;
+const bit<16> ETHERTYPE_ARP    = 0x0806;
 
-// Standard Ethernet
+// --- 2. Header Definitions ---
+
 header ethernet_t {
     bit<48> dstAddr;
     bit<48> srcAddr;
     bit<16> etherType;
 }
 
-// The 'InFlow' header, as per your article [cite: 3542-3543]
 header ifc_t {
     bit<16> conf_mask;
     bit<16> integ_mask;
     bit<8>  auth;
 }
 
-// Standard IPv4
 header ipv4_t {
     bit<4>  version;
     bit<4>  ihl;
@@ -42,19 +40,18 @@ header ipv4_t {
     bit<32> dstAddr;
 }
 
-// Struct containing all headers our switch will process
 struct headers_t {
     ethernet_t eth;
-    ifc_t      ifc;  // InFlow header
-    ipv4_t     ipv4; // Payload
+    ifc_t      ifc;
+    ipv4_t     ipv4;
 }
 
-// We can add fields here for Phase 2
 struct metadata_t {
-    bit<1> verify_auth; // 1 = Check Auth, 0 = Don't Check
+    bit<1> verify_auth;
+    bit<1> ingress_is_host;
 }
 
-// --- 2. Parser Definition ---
+// --- 3. Parser ---
 
 parser InFlowParser(packet_in packet,
                     out headers_t hdr,
@@ -67,7 +64,6 @@ parser InFlowParser(packet_in packet,
 
     state parse_ethernet {
         packet.extract(hdr.eth);
-        // Decide where to go based on EtherType
         transition select(hdr.eth.etherType) {
             ETHERTYPE_INFLOW: parse_ifc;
             ETHERTYPE_IPV4:   parse_ipv4;
@@ -75,26 +71,18 @@ parser InFlowParser(packet_in packet,
         }
     }
 
-    // This state is entered if the EtherType matches ETHERTYPE_INFLOW
     state parse_ifc {
         packet.extract(hdr.ifc);
-        // After InFlow, we assume an IPv4 payload
-        // This is a design decision.
         transition parse_ipv4;
     }
 
-    // This state is entered for standard IPv4 or after parsing InFlow
     state parse_ipv4 {
         packet.extract(hdr.ipv4);
         transition accept;
     }
-
-    //state accept {
-        /* End of parsing */
-    //}
 }
 
-// --- 3. Ingress Control (Phase 2) ---
+// --- 4. Ingress Control ---
 
 control InFlowIngress(inout headers_t hdr,
                       inout metadata_t meta,
@@ -117,7 +105,7 @@ control InFlowIngress(inout headers_t hdr,
         std_meta.egress_spec = port;
     }
 
-    // ACTION: Tagging (Source Domain / S1)
+    // Edge tagging: only for plain IPv4 coming from host-side ingress
     action inflow_tag(bit<16> conf, bit<16> integ, bit<8> auth) {
         hdr.ifc.setValid();
         hdr.ifc.conf_mask = conf;
@@ -126,115 +114,168 @@ control InFlowIngress(inout headers_t hdr,
         hdr.eth.etherType = ETHERTYPE_INFLOW;
     }
 
-    // ACTION: Declassification (Destination Domain / S3)
+    // Destination edge: remove InFlow before delivery to final host
     action inflow_declassify() {
         hdr.ifc.setInvalid();
         hdr.eth.etherType = ETHERTYPE_IPV4;
     }
-    
-    // --- NEW ACTIONS FOR PHASE 5 ---
 
-// ACTION: Transit Check (Triggered by S2)
-    // Old way: auth_check.apply();  <-- CAUSED ERROR
-    // New way: Set the flag
+    // Transit switch requests token validation
     action inflow_transit() {
         meta.verify_auth = 1;
     }
 
-    // ACTION: Auth Match (Used when token is valid)
-    // If the table finds a match, we do nothing (allow packet).
     action auth_match() {
-        // No-op: Packet is safe.
+        /* no-op */
+    }
+
+    action set_ingress_host() {
+        meta.ingress_is_host = 1;
+    }
+
+    action set_ingress_transit() {
+        meta.ingress_is_host = 0;
     }
 
     // --- Tables ---
 
+    table ingress_port_role {
+        key = {
+            std_meta.ingress_port: exact;
+        }
+        actions = {
+            set_ingress_host;
+            set_ingress_transit;
+            NoAction;
+        }
+        size = 16;
+        default_action = set_ingress_transit();
+    }
+
     table ipv4_lpm {
-        key = { hdr.ipv4.dstAddr: lpm; }
-        actions = { ipv4_forward; drop; NoAction; }
+        key = {
+            hdr.ipv4.dstAddr: lpm;
+        }
+        actions = {
+            ipv4_forward;
+            drop;
+            NoAction;
+        }
         size = 1024;
         default_action = drop();
     }
 
-    // This handles Tagging and Declassifying
+    // Used only when the packet arrives already carrying InFlow.
+    // Typical use:
+    // - S2 ingress from transit link -> inflow_transit
+    // - S3 ingress from transit link -> inflow_declassify
     table inflow_op {
-        key = { std_meta.ingress_port: exact; }
-        actions = { inflow_tag; inflow_declassify; inflow_transit; NoAction; }
+        key = {
+            std_meta.ingress_port: exact;
+        }
+        actions = {
+            inflow_declassify;
+            inflow_transit;
+            NoAction;
+        }
+        size = 1024;
+        default_action = NoAction();
+    }
+
+    // Used only for plain IPv4 packets, typically at source edge host port.
+    table inflow_edge_tag {
+        key = {
+            std_meta.ingress_port: exact;
+        }
+        actions = {
+            inflow_tag;
+            NoAction;
+        }
         size = 1024;
         default_action = NoAction();
     }
 
     table l2_fwd {
-        key = { std_meta.ingress_port: exact; }
-        actions = { l2_forward; drop; }
+        key = {
+            std_meta.ingress_port: exact;
+        }
+        actions = {
+            l2_forward;
+            drop;
+        }
         size = 1024;
         default_action = drop();
     }
 
-    // --- NEW TABLE FOR PHASE 5 ---
-    // The Firewall Table
-    // Matches specific (Conf + Integ + Auth) combinations.
-    // If a packet has a token that isn't in this table -> DROP.
     table auth_check {
         key = {
-            hdr.ifc.conf_mask: exact;
+            hdr.ifc.conf_mask:  exact;
             hdr.ifc.integ_mask: exact;
-            hdr.ifc.auth: exact;
+            hdr.ifc.auth:       exact;
         }
-        actions = { auth_match; drop; }
+        actions = {
+            auth_match;
+            drop;
+        }
         size = 1024;
         default_action = drop();
     }
 
-// --- Pipeline Logic ---
-    apply {
-        if (hdr.ipv4.isValid()) {
-            // 1. Security Operations
-            // This might run 'inflow_transit', which sets meta.verify_auth = 1
-            inflow_op.apply();
+    // --- Pipeline Logic ---
 
-            // 2. Check if we need to verify authentication
-            if (meta.verify_auth == 1) {
-                auth_check.apply();
-            }
-            
-            // 3. Routing
-            ipv4_lpm.apply();
-        } 
-        else if (hdr.eth.etherType == 0x0806) {
+    apply {
+        meta.verify_auth = 0;
+        meta.ingress_is_host = 0;
+
+        ingress_port_role.apply();
+
+        if (hdr.eth.etherType == ETHERTYPE_ARP) {
             l2_fwd.apply();
+        } else if (hdr.ifc.isValid() && hdr.ipv4.isValid()) {
+            // Security fix:
+            // a host-facing ingress port must never accept a packet
+            // that is already encapsulated with InFlow.
+            if (meta.ingress_is_host == 1) {
+                drop();
+            } else {
+                inflow_op.apply();
+
+                if (meta.verify_auth == 1) {
+                    auth_check.apply();
+                }
+
+                ipv4_lpm.apply();
+            }
+        } else if ((!hdr.ifc.isValid()) && hdr.ipv4.isValid()) {
+            // Plain IPv4 packet: edge switch may tag it, transit switches usually NoAction
+            inflow_edge_tag.apply();
+            ipv4_lpm.apply();
         }
     }
 }
 
-// --- 4. Egress Control (Phase 2) ---
+// --- 5. Egress Control ---
 
-// This is the "Egress Match-Action Pipeline" [cite: 38, 92]
 control InFlowEgress(inout headers_t hdr,
                      inout metadata_t meta,
                      inout standard_metadata_t std_meta) {
-    apply {
-        // Empty for Phase 1.
-    }
+    apply { }
 }
 
-// --- 5. Deparser Definition ---
+// --- 6. Deparser ---
 
-// Reconstructs the packet before it's sent out [cite: 47, 96]
 control InFlowDeparser(packet_out packet, in headers_t hdr) {
     apply {
-        // We must emit headers in the correct order
-        // and only if they are valid (i.e., were parsed)
         packet.emit(hdr.eth);
-        packet.emit(hdr.ifc); // Emits if hdr.ifc.isValid() is true
+        packet.emit(hdr.ifc);
         packet.emit(hdr.ipv4);
     }
 }
 
-// --- 6. Checksum Controls ---
+// --- 7. Checksum Controls ---
+
 control InFlowVerifyChecksum(inout headers_t hdr, inout metadata_t meta) {
     apply {
-        // Verify IPv4 Checksum
         verify_checksum(
             hdr.ipv4.isValid(),
             {
@@ -258,8 +299,6 @@ control InFlowVerifyChecksum(inout headers_t hdr, inout metadata_t meta) {
 
 control InFlowComputeChecksum(inout headers_t hdr, inout metadata_t meta) {
     apply {
-        // Recalculate IPv4 Checksum
-        // This is required because we modified the TTL in Ingress
         update_checksum(
             hdr.ipv4.isValid(),
             {
@@ -281,9 +320,8 @@ control InFlowComputeChecksum(inout headers_t hdr, inout metadata_t meta) {
     }
 }
 
-// --- 7. Switch Instantiation ---
+// --- 8. Switch Instantiation ---
 
-// This connects all the programmable blocks [cite: 82]
 V1Switch(
     InFlowParser(),
     InFlowVerifyChecksum(),
